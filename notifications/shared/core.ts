@@ -11,6 +11,7 @@
  * and toast sink are injected.
  */
 import { toPermissionSummary } from "./permission"
+import { killInflightCommands } from "./platform"
 import { playSound, resolveSoundPath } from "./sound"
 import type {
   EventKey,
@@ -75,6 +76,12 @@ export const createNotificationCore = (
 
   const recentNotifications = new Map<string, number>()
 
+  // Sound resolution performs filesystem existence checks. The config is read
+  // once per plugin generation, so each configured sound only needs resolving
+  // once; cache misses (including "not found") are cached too, which also keeps
+  // the warning from repeating on every notification.
+  const soundPathCache = new Map<string, string | null>()
+
   const shouldNotify = (key: string): boolean => {
     const now = Date.now()
     const windowMs = config.dedupeWindowMs
@@ -93,16 +100,35 @@ export const createNotificationCore = (
     const last = recentNotifications.get(key)
     if (last !== undefined && now - last < windowMs) return false
 
-    // Make room only after the repeat check. The map order is insertion
-    // order, so the oldest live entries are removed first.
+    // Make room only after the repeat check. Keys are only inserted on a new
+    // notification, so Map insertion order is timestamp order: walking the
+    // keys evicts the oldest live entries without the O(n log n) sort a
+    // large cap would otherwise pay on every event.
     if (recentNotifications.size >= maxEntries) {
-      const sorted = [...recentNotifications.entries()].sort((a, b) => a[1] - b[1])
-      const toRemove = sorted.slice(0, recentNotifications.size - maxEntries + 1)
-      for (const [candidate] of toRemove) recentNotifications.delete(candidate)
+      let overflow = recentNotifications.size - maxEntries + 1
+      for (const candidate of recentNotifications.keys()) {
+        if (overflow <= 0) break
+        recentNotifications.delete(candidate)
+        overflow--
+      }
     }
 
     recentNotifications.set(key, now)
     return true
+  }
+
+  /**
+   * Play a sound without blocking the host's event dispatch. `playSound` waits
+   * for the player process to exit, which can take seconds; notification
+   * handlers must resolve immediately. Failures are already swallowed by
+   * `runCommand`; the catch also guards a malformed player path.
+   */
+  const startSound = (path: string): void => {
+    void playSound(path).catch((err: unknown) => {
+      if (disposed) return
+      const detail = err instanceof Error ? err.message : String(err)
+      console.warn(`[NotificationsPlugin] Failed to play sound: ${detail}`)
+    })
   }
 
   const deliver = async (message: string, key: EventKey): Promise<void> => {
@@ -121,10 +147,11 @@ export const createNotificationCore = (
     }
 
     if (disposed || !config.soundEnabled) return
-    const soundPath = resolveSoundPath(config.sounds[key])
+    const soundPath = resolveSoundPath(config.sounds[key], soundPathCache)
     // Disposal may have happened while resolving the sound path.
     if (disposed || !soundPath) return
-    await playSound(soundPath)
+    // Fire-and-forget: the sound process must not hold up event dispatch.
+    startSound(soundPath)
   }
 
   const notify = async (message: string, key: EventKey): Promise<void> => {
@@ -252,10 +279,13 @@ export const createNotificationCore = (
     data: PermissionSummaryInput,
   ): Promise<void> => {
     try {
-      if (disposed || !config.events.permission) return
+      // Record the request before any eligibility check, matching
+      // questionAsked: a focused/disabled request is still never alerted twice,
+      // and reply/session-delete cleanup keeps working.
       if (permissions.has(permissionID)) return
       permissions.set(permissionID, sessionID)
       trimMap(permissions)
+      if (disposed || !config.events.permission) return
       const action = data.action ?? "unknown"
       if (await focus.isTerminalFocused()) return
       if (disposed || !shouldNotify(`permission:${action}`)) return
@@ -289,6 +319,15 @@ export const createNotificationCore = (
     // Flip the guard first so an in-flight async handler that resumes during or
     // after teardown cannot notify or play a sound.
     disposed = true
+    // Stop a player or focus probe that is still running for this generation.
+    killInflightCommands()
+    recentNotifications.clear()
+    soundPathCache.clear()
+    errored.clear()
+    terminal.clear()
+    forms.clear()
+    permissions.clear()
+    subagents.clear()
   }
 
   return {

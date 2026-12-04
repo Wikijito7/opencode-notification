@@ -18,6 +18,9 @@
  *
  * Platform support: macOS (full), Linux (notifications + sound + X11 focus).
  * Windows is explicitly unsupported.
+ *
+ * TODO(2027-02): remove this archived v1 server reference together with the v1
+ * TUI adapter (`../../notifications.tsx`) when v1 support is retired.
  */
 
 import os from "node:os"

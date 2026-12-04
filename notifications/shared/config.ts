@@ -184,6 +184,9 @@ export const deepMerge = <T,>(target: T, source: DeepPartial<T>): T => {
  * Read and normalize the shared JSONC config. A missing file yields the
  * built-in defaults; malformed JSONC logs once and also falls back to defaults,
  * with every field validated independently.
+ *
+ * Both adapters call this once during setup, so editing the file while the TUI
+ * is running has no effect until OpenCode is restarted or the TUI is reloaded.
  */
 export const loadConfig = (configPath: string): NotificationsConfig => {
   const rawConfig = existsSync(configPath) ? parseJsonc(readFileSync(configPath, "utf8")) : {}

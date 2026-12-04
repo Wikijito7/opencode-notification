@@ -52,7 +52,13 @@ export interface PermissionSummaryInput {
   message?: string
 }
 
-/** Normalized error toast. v2 forwards `sessionID`; v1 drops it. */
+/**
+ * Normalized error toast.
+ *
+ * Intentional generation difference: v2 forwards `sessionID` to the host (its
+ * toast API accepts it), while v1 drops it because the v1 toast shape has no
+ * session field.
+ */
 export interface ToastInput {
   sessionID?: string
   title: string

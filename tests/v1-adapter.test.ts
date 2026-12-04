@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it } from "bun:test"
-import { execCalls, resetRuntime } from "./runtime-mocks"
+import {
+  execCalls,
+  pendingCommandCount,
+  releaseCommands,
+  resetRuntime,
+} from "./runtime-mocks"
 
 const adapter = (await import("../notifications")) as {
   default: {
@@ -22,6 +27,8 @@ interface V1HarnessOptions {
   failingEventRegistration?: string
   sessions?: Record<string, { parentID?: string }>
   hostState?: "present" | "missing" | "missing-session"
+  existingPaths?: string[]
+  deferCommands?: boolean
 }
 
 const createV1Harness = async (options: V1HarnessOptions = {}) => {
@@ -32,6 +39,8 @@ const createV1Harness = async (options: V1HarnessOptions = {}) => {
       ...options.config,
     },
     focused: false,
+    existingPaths: options.existingPaths,
+    deferCommands: options.deferCommands,
   })
 
   const handlers = new Map<string, (event: unknown) => unknown>()
@@ -473,6 +482,78 @@ describe("v1 TUI adapter", () => {
     })
 
     expect(harness.notifications).toEqual([])
+  })
+
+  it("promotes a session to child when session.updated later supplies a parentID", async () => {
+    const harness = await createV1Harness()
+
+    await harness.emit("session.created", {
+      sessionID: "child",
+      info: {},
+    })
+    await harness.emit("session.updated", {
+      sessionID: "child",
+      info: { parentID: "parent" },
+    })
+    await harness.emit("session.status", {
+      sessionID: "child",
+      status: { type: "idle" },
+    })
+
+    expect(harness.notifications).toEqual([])
+  })
+
+  it("does not demote a child when a later update omits parentID", async () => {
+    const harness = await createV1Harness()
+
+    await harness.emit("session.created", {
+      sessionID: "child",
+      info: { parentID: "parent" },
+    })
+    await harness.emit("session.updated", {
+      sessionID: "child",
+      info: {},
+    })
+    await harness.emit("session.status", {
+      sessionID: "child",
+      status: { type: "idle" },
+    })
+
+    expect(harness.notifications).toEqual([])
+  })
+
+  it("does not block event dispatch while the sound process runs", async () => {
+    const path = "/Users/assert-ape/custom/v1-slow-idle.aiff"
+    const harness = await createV1Harness({
+      config: {
+        soundEnabled: true,
+        sounds: { idle: path },
+      },
+      existingPaths: [path],
+      deferCommands: true,
+    })
+    // Renderer blur avoids a deferred focus probe; only the sound player runs.
+    harness.rendererListeners.get("blur")?.()
+
+    const emitted = harness.emit("session.status", {
+      sessionID: "main",
+      status: { type: "idle" },
+    })
+    const outcome = await Promise.race([
+      emitted.then(() => "resolved" as const),
+      new Promise<"timeout">((resolve) =>
+        setTimeout(() => resolve("timeout"), 200),
+      ),
+    ])
+
+    expect(outcome).toBe("resolved")
+    expect(harness.notifications).toEqual([
+      { message: "Task completed!", title: "OpenCode" },
+    ])
+    expect(pendingCommandCount()).toBe(1)
+
+    releaseCommands()
+    harness.disposeNow()
   })
 
   it("suppresses completion when api.state identifies the session as a child", async () => {

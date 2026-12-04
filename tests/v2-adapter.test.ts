@@ -6,6 +6,7 @@ import {
   messagesOf,
   type Harness,
 } from "./harness"
+import { killedCalls } from "./runtime-mocks"
 
 const REAL_NOW = Date.now
 const ORIGINAL_TERM_PROGRAM = process.env.TERM_PROGRAM
@@ -299,6 +300,67 @@ describe("completion policy", () => {
     harness.sessions.set("child", { parentID: "parent" })
 
     await completion(harness, "child")
+
+    expect(messagesOf(harness)).toEqual([])
+  })
+
+  it("suppresses completion when session.forked supplies the parentID", async () => {
+    const harness = await createHarness()
+
+    await harness.emit("session.forked", {
+      sessionID: "child",
+      parentID: "parent",
+    })
+    await completion(harness, "child")
+
+    expect(messagesOf(harness)).toEqual([])
+  })
+
+  it("suppresses completion when session.updated supplies a top-level parentID", async () => {
+    const harness = await createHarness()
+
+    await harness.emit("session.updated", {
+      sessionID: "child",
+      parentID: "parent",
+    })
+    await completion(harness, "child")
+
+    expect(messagesOf(harness)).toEqual([])
+  })
+
+  it("suppresses completion when session.updated nests the parentID under info", async () => {
+    const harness = await createHarness()
+
+    await harness.emit("session.updated", {
+      sessionID: "child",
+      info: { parentID: "parent" },
+    })
+    await completion(harness, "child")
+
+    expect(messagesOf(harness)).toEqual([])
+  })
+
+  it("does not classify a session as a child on an update without a parentID", async () => {
+    const harness = await createHarness()
+
+    await harness.emit("session.created", {
+      sessionID: "root",
+      info: {},
+    })
+    await harness.emit("session.updated", {
+      sessionID: "root",
+      info: {},
+    })
+    await completion(harness, "root")
+
+    expect(messagesOf(harness)).toEqual(["Task completed!"])
+  })
+
+  it("suppresses an interrupted execution discovered as a child via session lookup", async () => {
+    const harness = await createHarness()
+    harness.sessions.set("child", { parentID: "parent" })
+
+    await harness.emit("session.execution.interrupted", { sessionID: "child" })
 
     expect(messagesOf(harness)).toEqual([])
   })
@@ -658,6 +720,57 @@ describe("permission policy", () => {
 
     expect(messagesOf(harness)).toEqual([])
   })
+
+  it("records a focused permission request so a replay after blur stays silent", async () => {
+    const harness = await createHarness({
+      config: { ...BASE_CONFIG, dedupeWindowMs: 60_000 },
+    })
+
+    harness.emitRenderer("focus")
+    await harness.emit(
+      "permission.asked",
+      permissionAsked("p1", "shell", ["ls"]),
+    )
+    expect(messagesOf(harness)).toEqual([])
+
+    // p1 was tracked before the focus check; replaying it must not alert.
+    harness.emitRenderer("blur")
+    await harness.emit(
+      "permission.asked",
+      permissionAsked("p1", "shell", ["ls"]),
+    )
+    expect(messagesOf(harness)).toEqual([])
+
+    await harness.emit(
+      "permission.asked",
+      permissionAsked("p2", "read", ["src/a.ts"]),
+    )
+    expect(messagesOf(harness)).toEqual([
+      "I need permission to do: read: a.ts",
+    ])
+  })
+
+  it("clears a focused permission request on reply", async () => {
+    const harness = await createHarness({
+      config: { ...BASE_CONFIG, dedupeWindowMs: 60_000 },
+    })
+    const event = permissionAsked("p1", "shell", ["ls"])
+
+    harness.emitRenderer("focus")
+    await harness.emit("permission.asked", event)
+    await harness.emit("permission.replied", {
+      sessionID: "main",
+      requestID: "p1",
+      reply: "once",
+    })
+
+    harness.emitRenderer("blur")
+    await harness.emit("permission.asked", event)
+
+    expect(messagesOf(harness)).toEqual([
+      "I need permission to do: run: ls",
+    ])
+  })
 })
 
 describe("failed execution policy", () => {
@@ -700,6 +813,54 @@ describe("failed execution policy", () => {
     await harness.emit("session.execution.failed", {
       sessionID: "main",
       error: { type: "unknown", message: "" },
+    })
+
+    expect(messagesOf(harness)).toEqual([DEFAULT_ERROR_MESSAGE])
+    expect(harness.toasts).toEqual([])
+  })
+
+  it("extracts a nested error.data.message for the toast", async () => {
+    const harness = await createHarness()
+
+    await harness.emit("session.execution.failed", {
+      sessionID: "main",
+      error: { type: "api", data: { message: "nested provider detail" } },
+    })
+
+    expect(messagesOf(harness)).toEqual([DEFAULT_ERROR_MESSAGE])
+    expect(harness.toasts).toEqual([
+      {
+        sessionID: "main",
+        title: "Session failed",
+        message: "nested provider detail",
+        variant: "error",
+      },
+    ])
+  })
+
+  it("prefers a direct error.message over nested error.data.message", async () => {
+    const harness = await createHarness()
+
+    await harness.emit("session.execution.failed", {
+      sessionID: "main",
+      error: {
+        type: "api",
+        message: "direct detail",
+        data: { message: "nested detail" },
+      },
+    })
+
+    expect(harness.toasts.map((toast) => toast.message)).toEqual([
+      "direct detail",
+    ])
+  })
+
+  it("ignores a non-string error detail and skips the toast", async () => {
+    const harness = await createHarness()
+
+    await harness.emit("session.execution.failed", {
+      sessionID: "main",
+      error: { type: "api", message: 42, data: { message: 7 } },
     })
 
     expect(messagesOf(harness)).toEqual([DEFAULT_ERROR_MESSAGE])
@@ -821,6 +982,47 @@ describe("bounded lifecycle sets", () => {
 
     expect(messagesOf(questionHarness)).toEqual([
       "I have a question for you!",
+    ])
+  })
+
+  it("evicts the oldest inserted dedupe key when at capacity", async () => {
+    const harness = await createHarness({
+      config: {
+        ...BASE_CONFIG,
+        dedupeWindowMs: 60_000,
+        maxRecentNotifications: 3,
+      },
+    })
+
+    await harness.emit(
+      "permission.asked",
+      permissionAsked("p1", "shell", ["ls"]),
+    )
+    await harness.emit(
+      "permission.asked",
+      permissionAsked("p2", "read", ["src/a.ts"]),
+    )
+    await harness.emit(
+      "permission.asked",
+      permissionAsked("p3", "glob", ["**/*.ts"]),
+    )
+    // The shell key is the oldest inserted entry and is evicted here.
+    await harness.emit(
+      "permission.asked",
+      permissionAsked("p4", "grep", ["TODO"]),
+    )
+    // Its key is gone, so a repeat shell request alerts again.
+    await harness.emit(
+      "permission.asked",
+      permissionAsked("p5", "shell", ["ls"]),
+    )
+
+    expect(messagesOf(harness)).toEqual([
+      "I need permission to do: run: ls",
+      "I need permission to do: read: a.ts",
+      "I need permission to do: search files: **/*.ts",
+      "I need permission to do: search contents: TODO",
+      "I need permission to do: run: ls",
     ])
   })
 })
@@ -967,7 +1169,9 @@ describe("renderer focus policy", () => {
     const harness = await createHarness()
     const registered = harness.handlers.size
 
-    expect(registered).toBe(11)
+    // 11 execution/form/permission/lifecycle handlers plus the defensive
+    // `session.updated` and the real `session.forked` late-parent signals.
+    expect(registered).toBe(13)
 
     harness.dispose()
 
@@ -1040,6 +1244,65 @@ describe("sound path resolution", () => {
     await completion(harness, "main")
 
     expect(soundPlayed(harness)).toBe("/System/Library/Sounds/Funk.aiff")
+  })
+
+  it("does not block event dispatch while the sound process runs", async () => {
+    const path = `${FAKE_HOME}/custom/slow-idle.aiff`
+    const harness = await createHarness({
+      config: {
+        ...BASE_CONFIG,
+        soundEnabled: true,
+        sounds: { idle: path },
+      },
+      existingPaths: [path],
+      deferCommands: true,
+    })
+    harness.emitRenderer("blur")
+
+    const dispatched = harness.dispatch("session.execution.succeeded", {
+      sessionID: "main",
+    })
+    const outcome = await Promise.race([
+      dispatched.then(() => "resolved" as const),
+      new Promise<"timeout">((resolve) =>
+        setTimeout(() => resolve("timeout"), 200),
+      ),
+    ])
+
+    expect(outcome).toBe("resolved")
+    expect(messagesOf(harness)).toEqual(["Task completed!"])
+    // The player command is still pending, proving dispatch did not await it.
+    expect(harness.pendingCommandCount()).toBe(1)
+
+    harness.releaseCommands()
+    harness.dispose()
+  })
+
+  it("kills an in-flight sound on dispose", async () => {
+    const path = `${FAKE_HOME}/custom/disposed-idle.aiff`
+    const harness = await createHarness({
+      config: {
+        ...BASE_CONFIG,
+        soundEnabled: true,
+        sounds: { idle: path },
+      },
+      existingPaths: [path],
+      deferCommands: true,
+    })
+    harness.emitRenderer("blur")
+
+    await harness.dispatch("session.execution.succeeded", { sessionID: "main" })
+    expect(harness.pendingCommandCount()).toBe(1)
+    expect(killedCalls).toEqual([])
+
+    harness.dispose()
+
+    expect(killedCalls).toEqual([
+      { file: "afplay", args: [path], signal: "SIGTERM" },
+    ])
+    expect(messagesOf(harness)).toEqual(["Task completed!"])
+
+    harness.releaseCommands()
   })
 })
 
@@ -1121,6 +1384,51 @@ describe("v2 adapter remaining event mappings", () => {
     await harness.emit("session.execution.interrupted", { sessionID: "main" })
 
     expect(messagesOf(harness)).toEqual(["Task completed!"])
+  })
+
+  it("does not double-fire when succeeded follows interrupted", async () => {
+    const harness = await createHarness()
+
+    await harness.emit("session.execution.interrupted", { sessionID: "main" })
+    await completion(harness, "main")
+
+    expect(messagesOf(harness)).toEqual(["Task completed!"])
+  })
+
+  it("fires again after started resets the interrupted guard", async () => {
+    const harness = await createHarness()
+
+    await harness.emit("session.execution.interrupted", { sessionID: "main" })
+    await harness.emit("session.execution.started", { sessionID: "main" })
+    await completion(harness, "main")
+
+    expect(messagesOf(harness)).toEqual([
+      "Task completed!",
+      "Task completed!",
+    ])
+  })
+
+  it("plays the idle sound only once for interrupted plus succeeded", async () => {
+    const path = `${FAKE_HOME}/custom/idle.aiff`
+    const harness = await createHarness({
+      config: {
+        ...BASE_CONFIG,
+        soundEnabled: true,
+        sounds: { idle: path },
+      },
+      existingPaths: [path],
+    })
+    // Renderer blur keeps the focus probe off the platform detector so the
+    // only child process in this test is the sound player.
+    harness.emitRenderer("blur")
+
+    await harness.emit("session.execution.interrupted", { sessionID: "main" })
+    await completion(harness, "main")
+
+    expect(audioCalls(harness)).toEqual(["afplay"])
+    expect(
+      harness.execCalls.find((call) => call.file === "afplay")?.args[0],
+    ).toBe(path)
   })
 
   it("maps form.cancelled so the form id can alert again", async () => {
