@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "bun:test"
 import {
+  execCalls,
   pendingCommandCount,
   releaseCommands,
   resetRuntime,
@@ -8,7 +9,9 @@ import {
 } from "./runtime-mocks"
 
 const { DEFAULTS } = await import("../notifications/shared/config")
-const { createFocusTracker } = await import("../notifications/shared/focus")
+const { createFocusTracker, FOCUS_PROBE_CACHE_TTL_MS } = await import(
+  "../notifications/shared/focus"
+)
 const { createNotificationCore } = await import(
   "../notifications/shared/core"
 )
@@ -238,5 +241,112 @@ describe("shared focus tracker", () => {
     expect(renderer.listeners.size).toBe(0)
     expect(await tracker.isTerminalFocused()).toBe(false)
     expect(() => tracker.dispose()).not.toThrow()
+  })
+
+  it("exposes a 250ms platform probe cache TTL", () => {
+    expect(FOCUS_PROBE_CACHE_TTL_MS).toBe(250)
+  })
+
+  it("reuses a platform probe inside the cache TTL", async () => {
+    const realNow = Date.now
+    let clock = 1_700_000_000_000
+    Date.now = (): number => clock
+    try {
+      runtime.commandStdout = "true"
+      const tracker = await createFocusTracker({
+        renderer: makeRenderer(),
+        config,
+        probeCacheTtlMs: FOCUS_PROBE_CACHE_TTL_MS,
+      })
+
+      expect(await tracker.isTerminalFocused()).toBe(true)
+
+      clock += FOCUS_PROBE_CACHE_TTL_MS - 1
+      runtime.commandStdout = "false"
+      expect(await tracker.isTerminalFocused()).toBe(true)
+
+      expect(execCalls.filter((call) => call.file === "osascript")).toHaveLength(1)
+      tracker.dispose()
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  it("re-probes once the cache TTL has elapsed", async () => {
+    const realNow = Date.now
+    let clock = 1_700_000_000_000
+    Date.now = (): number => clock
+    try {
+      runtime.commandStdout = "true"
+      const tracker = await createFocusTracker({
+        renderer: makeRenderer(),
+        config,
+        probeCacheTtlMs: FOCUS_PROBE_CACHE_TTL_MS,
+      })
+
+      expect(await tracker.isTerminalFocused()).toBe(true)
+
+      clock += FOCUS_PROBE_CACHE_TTL_MS
+      runtime.commandStdout = "false"
+      expect(await tracker.isTerminalFocused()).toBe(false)
+
+      expect(execCalls.filter((call) => call.file === "osascript")).toHaveLength(2)
+      tracker.dispose()
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  it("lets renderer focus/blur override a cached platform verdict", async () => {
+    runtime.commandStdout = "true"
+    const renderer = makeRenderer()
+    const tracker = await createFocusTracker({
+      renderer,
+      config,
+      probeCacheTtlMs: FOCUS_PROBE_CACHE_TTL_MS,
+    })
+
+    expect(await tracker.isTerminalFocused()).toBe(true)
+
+    // A blur is authoritative even though the cache still says focused.
+    renderer.emit("blur")
+    expect(await tracker.isTerminalFocused()).toBe(false)
+
+    // A focus is authoritative even though the platform probe is now stale.
+    renderer.emit("focus")
+    expect(await tracker.isTerminalFocused()).toBe(true)
+
+    expect(execCalls.filter((call) => call.file === "osascript")).toHaveLength(1)
+    tracker.dispose()
+  })
+
+  it("probes every call when the cache TTL is not enabled", async () => {
+    runtime.commandStdout = "true"
+    const tracker = await createFocusTracker({
+      renderer: makeRenderer(),
+      config,
+    })
+
+    expect(await tracker.isTerminalFocused()).toBe(true)
+    runtime.commandStdout = "false"
+    expect(await tracker.isTerminalFocused()).toBe(false)
+
+    expect(execCalls.filter((call) => call.file === "osascript")).toHaveLength(2)
+    tracker.dispose()
+  })
+
+  it("drops the cached verdict on dispose and fails closed", async () => {
+    runtime.commandStdout = "true"
+    const tracker = await createFocusTracker({
+      renderer: makeRenderer(),
+      config,
+      probeCacheTtlMs: FOCUS_PROBE_CACHE_TTL_MS,
+    })
+
+    expect(await tracker.isTerminalFocused()).toBe(true)
+    tracker.dispose()
+
+    expect(await tracker.isTerminalFocused()).toBe(true)
+    expect(execCalls.filter((call) => call.file === "osascript")).toHaveLength(1)
   })
 })

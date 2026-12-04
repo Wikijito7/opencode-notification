@@ -4,10 +4,20 @@
  * Sounds are played locally with the platform player (`afplay` on macOS,
  * `paplay` on Linux) and are unrelated to the notification bubble, which uses
  * the renderer's OSC notification primitive.
+ *
+ * Resolution walks the filesystem (`existsSync`), so callers that notify often
+ * can pass a cache map to resolve each configured value at most once.
  */
 import { existsSync } from "node:fs"
 import { homedir } from "node:os"
-import { extractFilename, isLinux, isMacOS, PLATFORM, runCommand } from "./platform"
+import {
+  extractFilename,
+  isLinux,
+  isMacOS,
+  PLATFORM,
+  runCommand,
+  type RunCommandOptions,
+} from "./platform"
 import type { EventKey, NotificationsConfig } from "./types"
 
 const FALLBACK_SOUNDS: Record<string, string> = {
@@ -44,8 +54,22 @@ const systemSoundPath = (name: string): string | null => {
  *   2. System sound stem → check /System/Library/Sounds or the freedesktop dir.
  *   3. Platform fallback (Glass on macOS, complete on Linux) when available.
  *   4. Nothing works → warn and disable sound.
+ *
+ * `cache` is optional: when supplied, a configured value is resolved (and its
+ * existence checks performed) only once for the lifetime of the cache.
  */
-export const resolveSoundPath = (nameOrPath: string): string | null => {
+export const resolveSoundPath = (
+  nameOrPath: string,
+  cache?: Map<string, string | null>,
+): string | null => {
+  if (cache?.has(nameOrPath)) return cache.get(nameOrPath) ?? null
+
+  const resolved = resolveSoundPathUncached(nameOrPath)
+  cache?.set(nameOrPath, resolved)
+  return resolved
+}
+
+const resolveSoundPathUncached = (nameOrPath: string): string | null => {
   let candidateName = nameOrPath
 
   if (isPathLike(nameOrPath)) {
@@ -73,20 +97,24 @@ export const resolveSoundPath = (nameOrPath: string): string | null => {
   return null
 }
 
-export const playSound = async (path: string): Promise<void> => {
+export const playSound = (
+  path: string,
+  options: RunCommandOptions = {},
+): Promise<void> => {
   const player = soundPlayers[PLATFORM]
-  if (!player) return
-  await runCommand([player, path])
+  if (!player) return Promise.resolve()
+  return runCommand([player, path], options).then(() => undefined)
 }
 
 /** Resolve and play the sound configured for an event, when enabled. */
 export const playConfiguredSound = async (
   config: NotificationsConfig,
   key: EventKey,
+  cache?: Map<string, string | null>,
 ): Promise<void> => {
   if (!config.soundEnabled) return
   if (!isMacOS && !isLinux) return
-  const path = resolveSoundPath(config.sounds[key])
+  const path = resolveSoundPath(config.sounds[key], cache)
   if (!path) return
   await playSound(path)
 }

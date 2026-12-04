@@ -28,12 +28,15 @@
  * notification primitive as v2. The v1 built-in notification plugin
  * (`internal:notifications`) should be disabled in `tui.json` so nothing
  * double-fires.
+ *
+ * TODO(2027-02): remove this v1 adapter (and `legacy/v1/`) once v1 support is
+ * retired; the `notifications/` directory is the surviving v2 package.
  */
 import { fileURLToPath } from "node:url"
 import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui"
 import { loadConfig } from "./notifications/shared/config"
 import { createNotificationCore } from "./notifications/shared/core"
-import { createFocusTracker } from "./notifications/shared/focus"
+import { createFocusTracker, FOCUS_PROBE_CACHE_TTL_MS } from "./notifications/shared/focus"
 import { isSupported, PLATFORM } from "./notifications/shared/platform"
 import type {
   FocusRenderer,
@@ -171,7 +174,13 @@ const tui: TuiPlugin = async (rawApi) => {
   )
   const config = loadConfig(configPath)
 
-  const focus = await createFocusTracker({ renderer: api.renderer, config })
+  const focus = await createFocusTracker({
+    renderer: api.renderer,
+    config,
+    // Share the short platform-probe cache with v2 so both generations avoid a
+    // per-notification osascript/xdotool call.
+    probeCacheTtlMs: FOCUS_PROBE_CACHE_TTL_MS,
+  })
   const core = createNotificationCore({
     config,
     renderer: api.renderer,

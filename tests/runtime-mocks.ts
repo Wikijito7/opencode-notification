@@ -19,10 +19,18 @@ export interface ExecCall {
   args: string[]
 }
 
+/** A fake child process `kill()` call captured by the mock. */
+export interface KilledCall {
+  file: string
+  args: string[]
+  signal: string | undefined
+}
+
 export interface RuntimeState {
   configExists: boolean
   configText: string
   commandStdout: string
+  commandError: boolean
   deferCommands: boolean
   existingPaths: Set<string>
 }
@@ -31,11 +39,13 @@ export const runtime: RuntimeState = {
   configExists: true,
   configText: "{}",
   commandStdout: "false",
+  commandError: false,
   deferCommands: false,
   existingPaths: new Set(),
 }
 
 export const execCalls: ExecCall[] = []
+export const killedCalls: KilledCall[] = []
 let deferred: Array<() => void> = []
 
 const fakeExecFile = (
@@ -49,16 +59,29 @@ const fakeExecFile = (
   execCalls.push({ file, args })
   if (typeof callback !== "function") return undefined
 
+  // `runCommand` talks to `execFile` directly, so the callback follows Node's
+  // `(error, stdout, stderr)` signature rather than promisify's result object.
   const complete = (): void => {
-    ;(callback as (error: unknown, result: unknown) => void)(null, {
-      stdout: runtime.commandStdout,
-      stderr: "",
-    })
+    ;(callback as (error: unknown, stdout: string, stderr: string) => void)(
+      runtime.commandError ? new Error(`command failed: ${file}`) : null,
+      runtime.commandError ? "" : runtime.commandStdout,
+      "",
+    )
+  }
+
+  // Return a child-shaped object so `runCommand` can track and kill it. A
+  // synchronous completion leaves `runCommand`'s `settled` flag set, so it is
+  // never registered as in-flight.
+  const child = {
+    kill: (signal?: string): boolean => {
+      killedCalls.push({ file, args, signal })
+      return true
+    },
   }
 
   if (runtime.deferCommands) deferred.push(complete)
   else complete()
-  return undefined
+  return child
 }
 
 mock.module("node:child_process", () => ({
@@ -95,6 +118,7 @@ export interface ResetRuntimeOptions {
   focused?: boolean
   existingPaths?: string[]
   deferCommands?: boolean
+  commandError?: boolean
 }
 
 export const resetRuntime = (options: ResetRuntimeOptions = {}): void => {
@@ -107,10 +131,12 @@ export const resetRuntime = (options: ResetRuntimeOptions = {}): void => {
         ? config
         : JSON.stringify(config)
   runtime.commandStdout = options.focused ? "true" : "false"
+  runtime.commandError = options.commandError ?? false
   runtime.existingPaths = new Set(options.existingPaths ?? [])
   runtime.deferCommands = options.deferCommands ?? false
   deferred = []
   execCalls.length = 0
+  killedCalls.length = 0
 }
 
 export const pendingCommandCount = (): number => deferred.length

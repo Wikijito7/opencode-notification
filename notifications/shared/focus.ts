@@ -12,6 +12,15 @@ import type { FocusRenderer, FocusTracker, NotificationsConfig } from "./types"
 
 type TerminalProcessMap = Record<string, string | null>
 
+/**
+ * Focus probes should answer in tens of milliseconds. A hung `osascript`,
+ * `xdotool`, `xprop` or `ps` must not stall notification delivery, so probes
+ * are killed well before the generic command budget.
+ */
+export const FOCUS_PROBE_TIMEOUT_MS = 2_000
+
+const probeOptions = { timeoutMs: FOCUS_PROBE_TIMEOUT_MS }
+
 const MACOS_TERMINAL_PROCESS_NAMES: TerminalProcessMap = {
   ghostty: "Ghostty",
   kitty: "kitty",
@@ -48,7 +57,7 @@ const detectTerminalViaPsMacOS = async (): Promise<string | null> => {
   )
   let pid = process.ppid
   while (pid && pid > 1) {
-    const output = await runCommand(["ps", "-o", "comm=,ppid=", "-p", String(pid)])
+    const output = await runCommand(["ps", "-o", "comm=,ppid=", "-p", String(pid)], probeOptions)
     if (!output) break
     const parts = output.split(/\s+/)
     const comm = parts[0]
@@ -109,10 +118,10 @@ const detectDisplayServer = (): string => {
 // Wayland is therefore unsupported and stays unknown, leaving the renderer
 // focus/blur signal authoritative and the caller's fail-open fallback intact.
 const isTerminalFocusedX11 = async (terminalProcessName: string): Promise<boolean> => {
-  const winId = await runCommand(["xdotool", "getactivewindow"])
+  const winId = await runCommand(["xdotool", "getactivewindow"], probeOptions)
   if (!winId) return false
 
-  const xpropOutput = await runCommand(["xprop", "-id", winId, "_NET_WM_PID"])
+  const xpropOutput = await runCommand(["xprop", "-id", winId, "_NET_WM_PID"], probeOptions)
   if (!xpropOutput) return false
   const match = xpropOutput.match(/=\s*(\d+)/)
   if (!match) return false
@@ -137,13 +146,24 @@ const isTerminalFocusedLinux = async (terminalProcessName: string): Promise<bool
 
 const isTerminalFocusedMacOS = async (terminalProcessName: string): Promise<boolean> => {
   const script = `tell application "System Events" to return frontmost of process "${safe(terminalProcessName)}"`
-  const result = await runCommand(["osascript", "-e", script])
+  const result = await runCommand(["osascript", "-e", script], probeOptions)
   return result === "true"
 }
+
+/**
+ * How long a platform focus probe may be reused. `osascript`/`xdotool` cost
+ * tens to hundreds of milliseconds per notification, and focus rarely changes
+ * between two notifications, so a short cache removes that latency from the
+ * delivery path. The adapters enable it; the tracker default is off so callers
+ * that expect a fresh probe per call keep that behavior.
+ */
+export const FOCUS_PROBE_CACHE_TTL_MS = 250
 
 export interface CreateFocusTrackerOptions {
   renderer?: FocusRenderer
   config: NotificationsConfig
+  /** Reuse a platform probe result for this long. `0` (default) disables it. */
+  probeCacheTtlMs?: number
 }
 
 type RendererFocus = "unknown" | "focused" | "blurred"
@@ -162,6 +182,7 @@ export const createFocusTracker = async (
   options: CreateFocusTrackerOptions,
 ): Promise<FocusTracker> => {
   const { renderer, config } = options
+  const probeCacheTtlMs = options.probeCacheTtlMs ?? 0
 
   // Read through a mutable state object rather than a local `let`: each access
   // yields a fresh union value, so TypeScript does not narrow a post-await
@@ -172,6 +193,9 @@ export const createFocusTracker = async (
   let disposed = false
   let focusSubscribed = false
   let blurSubscribed = false
+  // Last platform probe result and when it was taken. Only consulted while the
+  // renderer has not reported focus, so a real focus/blur event always wins.
+  let probeCache: { at: number; focused: boolean } | null = null
 
   const onRendererFocus = (): void => {
     focusState.status = "focused"
@@ -211,6 +235,29 @@ export const createFocusTracker = async (
 
   const terminalProcessName: string | null = await detectTerminalProcessName(config)
 
+  /**
+   * Run the platform detector, reusing a recent answer when caching is on.
+   * The cache only ever holds the platform verdict; the caller still re-reads
+   * renderer focus after the probe so a focus/blur event that arrives meanwhile
+   * remains authoritative.
+   */
+  const detectPlatformFocus = async (processName: string): Promise<boolean> => {
+    const now = Date.now()
+    if (probeCacheTtlMs > 0 && probeCache && now - probeCache.at < probeCacheTtlMs) {
+      return probeCache.focused
+    }
+
+    let focused = false
+    if (isMacOS) focused = await isTerminalFocusedMacOS(processName)
+    else if (isLinux) focused = await isTerminalFocusedLinux(processName)
+    else return false
+
+    if (!disposed && probeCacheTtlMs > 0) {
+      probeCache = { at: Date.now(), focused }
+    }
+    return focused
+  }
+
   const isTerminalFocused = async (): Promise<boolean> => {
     if (disposed) return true
 
@@ -223,10 +270,7 @@ export const createFocusTracker = async (
     if (rendererFocus === "blurred") return false
     if (!terminalProcessName) return false
 
-    let platformFocused = false
-    if (isMacOS) platformFocused = await isTerminalFocusedMacOS(terminalProcessName)
-    else if (isLinux) platformFocused = await isTerminalFocusedLinux(terminalProcessName)
-    else return false
+    const platformFocused = await detectPlatformFocus(terminalProcessName)
 
     // Renderer focus/blur is authoritative, so a focus or blur event that
     // arrived while the platform detector was running must win over the
@@ -241,6 +285,7 @@ export const createFocusTracker = async (
   const dispose = (): void => {
     if (disposed) return
     disposed = true
+    probeCache = null
     // Only touch listeners that were actually installed. Cleanup is
     // best-effort and each listener is independent: a throwing `off("focus")`
     // must not prevent `off("blur")` from being attempted.

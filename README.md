@@ -229,15 +229,26 @@ Both adapters normalize their generation-specific events into the same shared co
 
 | Notification | v2 event(s) |
 | --- | --- |
-| Completion (`idle`) | `session.execution.succeeded`, `session.execution.interrupted` |
-| Error (`error`) | `session.execution.failed` |
+| Completion (`idle`) | `session.execution.succeeded`, `session.execution.interrupted` (both use the `messages.idle` copy and `sounds.idle`; the terminal guard prevents a following succeeded/idle from double-firing) |
+| Error (`error`) | `session.execution.failed` (reads `error.message` and nested `error.data.message`; raw detail is toast-only) |
 | Permission (`permission`) | `permission.asked` (deduped by permission ID, then by action); `permission.replied` clears the ID |
 | Question (`question`) | `form.created` where `form.metadata.kind === "question"` (deduped by form ID); `form.replied` / `form.cancelled` clear the ID |
-| Session lifecycle | `session.created` (tracks subagent `parentID`), `session.deleted` (drops every guard owned by the session) |
+| Session lifecycle | `session.created` (tracks subagent `parentID`), `session.deleted` (drops every guard owned by the session); `session.updated` is subscribed defensively for hosts that publish it, and `session.forked` supplies a real v2 late-parent signal; `context.data.session.get(sessionID)?.parentID` is the completion-time fallback |
 | Execution reset | `session.execution.started` clears the completion/error guards for that session |
 | Focus/disposal | `renderer` focus/blur listeners; the returned cleanup unsubscribes everything |
 
 Subagents suppress completion/idle notifications only. Their errors, permissions, and questions still notify. Cleanup happens on `session.deleted`, which also drops any form and permission dedupe entries owned by that session.
+
+### Deliberate generation differences
+
+- **Error toast.** v2 forwards `sessionID` to `ui.toast.show` so the host can associate the toast with a session; v1 drops it because the v1 toast shape has no session field.
+- **Late parentID.** v1 publishes `session.updated`; v2 currently publishes `session.created` plus `session.forked`. The v2 adapter subscribes to `session.updated` defensively and always falls back to the live session lookup.
+
+### Delivery performance
+
+- Sound playback is fire-and-forget: the notification handler returns as soon as the bubble is triggered, and the player process runs in the background (with a timeout and teardown kill).
+- Resolved sound paths are cached per plugin generation, so `existsSync` is not repeated for every notification. Restart/reload after changing sound paths.
+- Platform focus probes (`osascript`/`xdotool`) are cached for a short TTL while renderer focus is unknown. A renderer focus/blur event always overrides the cached platform verdict.
 
 ## Focus behavior
 
@@ -274,6 +285,7 @@ Sounds are separate from OSC: they are played locally by `afplay`/`paplay`.
 - **Wayland platform focus detection is unsupported.** On Wayland, only renderer focus/blur events can suppress notifications. If the terminal never reports focus, notifications are delivered (fail open).
 - **Notifications depend on the terminal.** If the terminal does not accept the selected OSC protocol (or passthrough is disabled), the bubble silently does not appear.
 - **Config requires a restart/reload.** It is read during setup.
+- **v1 adapter is on a removal path.** It is kept for dual-generation parity until February 2027; the v1 adapter and `legacy/v1/` carry `TODO(2027-02)` removal markers.
 - **Sound players are external.** `afplay`/`paplay` must exist and be on `PATH`.
 - Custom sound names are system stems by default; use absolute or `~/` paths for arbitrary files.
 

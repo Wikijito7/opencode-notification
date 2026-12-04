@@ -1,5 +1,11 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test"
-import "./runtime-mocks"
+import {
+  execCalls,
+  killedCalls,
+  pendingCommandCount,
+  releaseCommands,
+  resetRuntime,
+} from "./runtime-mocks"
 
 const { DEFAULTS } = await import("../notifications/shared/config")
 const { createNotificationCore } = await import("../notifications/shared/core")
@@ -310,5 +316,150 @@ describe("shared notification core", () => {
       toastFailed.core.failed("main", "detail"),
     ).resolves.toBeUndefined()
     expect(toastFailed.notifications).toHaveLength(1)
+  })
+
+  it("records a permission request even while focused so a replay cannot alert", async () => {
+    const focus = createFocus(true)
+    const { core, notifications } = createCore(
+      { dedupeWindowMs: 60_000 },
+      { focus },
+    )
+
+    await core.permissionAsked("p1", "main", {
+      action: "shell",
+      resources: ["ls"],
+    })
+    expect(notifications).toEqual([])
+
+    // The focused request was tracked before the focus check, so the same ID
+    // stays deduped once unfocused.
+    focus.setFocused(false)
+    await core.permissionAsked("p1", "main", {
+      action: "shell",
+      resources: ["ls"],
+    })
+    expect(notifications).toEqual([])
+
+    // A distinct request still alerts, proving tracking did not swallow it.
+    await core.permissionAsked("p2", "main", {
+      action: "read",
+      resources: ["src/a.ts"],
+    })
+    expect(notifications.map((item) => item.message)).toEqual([
+      "I need permission to do: read: a.ts",
+    ])
+
+    // Reply cleanup releases the focused request id for a later alert.
+    core.permissionResolved("p1")
+    await core.permissionAsked("p1", "main", {
+      action: "shell",
+      resources: ["ls"],
+    })
+    expect(notifications.map((item) => item.message)).toEqual([
+      "I need permission to do: read: a.ts",
+      "I need permission to do: run: ls",
+    ])
+  })
+
+  it("evicts the oldest inserted dedupe key first", async () => {
+    const { core, notifications } = createCore({
+      dedupeWindowMs: 60_000,
+      maxRecentNotifications: 3,
+    })
+
+    await core.permissionAsked("p1", "main", {
+      action: "shell",
+      resources: ["ls"],
+    })
+    await core.permissionAsked("p2", "main", {
+      action: "read",
+      resources: ["src/a.ts"],
+    })
+    await core.permissionAsked("p3", "main", {
+      action: "glob",
+      resources: ["**/*.ts"],
+    })
+    // At capacity, the shell key is the oldest and must be evicted.
+    await core.permissionAsked("p4", "main", {
+      action: "grep",
+      resources: ["TODO"],
+    })
+    // Its rate-limit key is gone, so the shell request alerts again.
+    await core.permissionAsked("p5", "main", {
+      action: "shell",
+      resources: ["ls"],
+    })
+
+    expect(notifications.map((item) => item.message)).toEqual([
+      "I need permission to do: run: ls",
+      "I need permission to do: read: a.ts",
+      "I need permission to do: search files: **/*.ts",
+      "I need permission to do: search contents: TODO",
+      "I need permission to do: run: ls",
+    ])
+  })
+
+  it("resolves completion without waiting for a fire-and-forget sound", async () => {
+    const path = "/Users/assert-ape/custom/idle.aiff"
+    resetRuntime({ deferCommands: true, existingPaths: [path] })
+    const { core, notifications } = createCore({
+      soundEnabled: true,
+      sounds: { idle: path },
+    })
+
+    await core.ended("main")
+
+    expect(notifications.map((item) => item.message)).toEqual([
+      "Task completed!",
+    ])
+    // The player is still running, yet ended() already resolved.
+    expect(pendingCommandCount()).toBe(1)
+    expect(execCalls).toEqual([{ file: "afplay", args: [path] }])
+
+    releaseCommands()
+    core.dispose()
+  })
+
+  it("kills an in-flight sound when disposed", async () => {
+    const path = "/Users/assert-ape/custom/error.aiff"
+    resetRuntime({ deferCommands: true, existingPaths: [path] })
+    const { core } = createCore({
+      soundEnabled: true,
+      sounds: { error: path },
+    })
+
+    await core.failed("main", "")
+    expect(pendingCommandCount()).toBe(1)
+
+    core.dispose()
+
+    expect(killedCalls).toEqual([
+      { file: "afplay", args: [path], signal: "SIGTERM" },
+    ])
+    expect(() => core.dispose()).not.toThrow()
+
+    releaseCommands()
+  })
+
+  it("suppresses every side effect after dispose and clears its guards", async () => {
+    const { core, notifications, toasts } = createCore()
+
+    core.dispose()
+
+    await core.ended("main")
+    await core.failed("main", "detail")
+    await core.questionAsked("q1", "main")
+    await core.permissionAsked("p1", "main", {
+      action: "shell",
+      resources: ["ls"],
+    })
+    core.started("main")
+    core.sessionCreated("child", "parent")
+    core.sessionDeleted("main")
+    core.questionResolved("q1")
+    core.permissionResolved("p1")
+
+    expect(notifications).toEqual([])
+    expect(toasts).toEqual([])
   })
 })
